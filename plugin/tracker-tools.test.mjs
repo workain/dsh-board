@@ -375,6 +375,31 @@ test('disabled, legacy and non-root identities retain ordinary approval policy',
   }
 });
 
+test('DSH 0.2.2 registry without roots() admits only a header-identified live root', async () => {
+  // DSH 0.2.2-rc.5 AgentRegistry has no roots(); a delegated child's session header names its parent.
+  const headers = {
+    root: id => ({ id }), 'root-origin-user': id => ({ id, origin: 'user' }),
+    child: id => ({ id, parentSession: 'parent', origin: 'subagent' }), 'subagent-no-parent': id => ({ id, origin: 'subagent' }),
+    'forked-child': id => ({ id, parentSession: 'parent' }), 'other-id': () => ({ id: 'session-2' }), absent: () => undefined, 'null': () => null,
+    throwing: () => { throw new Error('unreadable'); },
+  };
+  for (const [kind, header] of Object.entries(headers)) {
+    const context = exec();
+    const f = fixture({ allowUnattendedIssueCreation: () => ({ enabled: true, revision: 5 }), approval: () => 'rejected' });
+    setRoot(f, context); delete f.ctx.agents.roots;
+    Object.defineProperty(context.agent.session, 'header', { get: () => header(context.agent.id), configurable: true });
+    f.ctx.approval.config = { policy: 'ask' }; f.ctx.approval.overrideOf = () => undefined;
+    if (kind === 'root' || kind === 'root-origin-user') {
+      assert.deepEqual(parsed(await f.call('tracker_create_issue', createArgs, context)), { id: 'issue-2', key: 'ABC-2', version: 1, mode: 'unattended' }, kind);
+      assert.deepEqual(f.events.find(e => Array.isArray(e) && e[0] === 'create')[2], { unattendedRevision: 5 });
+      assert.equal(f.events.some(e => Array.isArray(e) && e[0] === 'approval'), false);
+    } else {
+      await assert.rejects(f.call('tracker_create_issue', createArgs, context), code('approval_denied'), kind);
+      assert.equal(f.events.some(e => Array.isArray(e) && e[0] === 'create'), false, kind);
+    }
+  }
+});
+
 test('stale or mismatched initiators cannot obtain unattended authority', async () => {
   for (const variant of ['idle', 'missing-initiator', 'different-initiator']) {
     const context = exec(), f = fixture({ allowUnattendedIssueCreation: () => ({ enabled: true, revision: 1 }), approval: () => 'rejected' });

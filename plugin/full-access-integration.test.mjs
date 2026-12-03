@@ -18,14 +18,20 @@ catch (error) {
   if (error.code === 'ENOENT') skipReason = `Installed DSH runtime unavailable under ${root}`;
   else throw error;
 }
-let Context, AgentRegistry, ToolRuntime, TOOL_RUNTIME_SCHEDULER;
+// DSH 0.2.2 replaced the ToolRuntime scheduler symbol with selectable executors.
+let Context, AgentRegistry, ToolRuntime, TOOL_RUNTIME_SCHEDULER, executors;
 if (!skipReason) {
   [{ Context }, { AgentRegistry }, { ToolRuntime, TOOL_RUNTIME_SCHEDULER }] = await Promise.all(modules.map(path => import(pathToFileURL(path).href)));
+  if (TOOL_RUNTIME_SCHEDULER === undefined) {
+    const executor = name => import(pathToFileURL(join(root, 'node_modules', '@deepseek-ai', name, 'lib/index.js')).href);
+    const [{ NativeToolExecutor }, { PtcExecutor }] = await Promise.all([executor('dsh-tool-executor-native'), executor('dsh-tool-executor-ptc')]);
+    executors = { native: ctx => new NativeToolExecutor(ctx), ptc: ctx => new PtcExecutor(ctx, {}) };
+  }
 }
 
 async function fixture(mode = 'native') {
   const ctx = new Context();
-  ctx.systemPrompt = { tools() {}, section() {}, getSectionOrder() { return 0; } };
+  ctx.systemPrompt = { tools() {}, section() { return () => {}; }, getSectionOrder() { return 0; } };
   new AgentRegistry(ctx);
   new ToolRuntime(ctx, { mode });
   let approvals = 0;
@@ -33,11 +39,12 @@ async function fixture(mode = 'native') {
   ctx.provide('workingDirectory', { async ensure() { return '/'; } });
 
   const events = [];
-  const agent = id => ({ id, status: 'running', session: { id, append: (type, data) => events.push({ type, data }) }, ctx });
-  const rootAgent = agent('root-session'), child = agent('child-session');
+  // DSH 0.2.2 identifies a delegated child by its session header; older registries by enter()'s parent.
+  const agent = (id, parentSession) => ({ id, status: 'running', session: { id, header: parentSession ? { id, parentSession, origin: 'subagent' } : { id }, append: (type, data) => events.push({ type, data }) }, ctx });
+  const rootAgent = agent('root-session'), child = agent('child-session', 'root-session');
   const detachRoot = ctx.agents.enter(rootAgent, undefined);
   const detachChild = ctx.agents.enter(child, rootAgent);
-  assert.deepEqual(ctx.agents.roots(), [rootAgent]);
+  if (typeof ctx.agents.roots === 'function') assert.deepEqual(ctx.agents.roots(), [rootAgent]);
 
   let state = { revision: 0, settings: { connection: null, workspaces: {} } };
   const settings = {
@@ -90,13 +97,18 @@ async function fixture(mode = 'native') {
     },
     async release() {},
   });
+  if (executors) ctx.tools.setExecutor(executors[mode](ctx));
   return { ctx, rootAgent, child, service, writes, initiators, events, get approvals() { return approvals; },
     async close() { disposeTools(); detachChild(); detachRoot(); await service.close(); } };
 }
 
 async function scheduled(ctx, agent, name, args, withInitiator = true) {
   const exec = { agent, name, callId: 'synthetic-call', arguments: args, signal: new AbortController().signal };
-  const run = async () => {
+  const run = executors ? async () => {
+    const batch = await ctx.tools.execute({ calls: [{ id: exec.callId, name, arguments: JSON.stringify(args) }], signal: exec.signal, agent });
+    assert.equal(batch.results.length, 1);
+    return batch.results[0].result;
+  } : async () => {
     const scheduler = ctx.tools[TOOL_RUNTIME_SCHEDULER];
     const prepared = await scheduler.prepare(exec);
     if (prepared.kind !== 'dispatch') return prepared.kind === 'post-result' ? scheduler.finalize(prepared.exec, prepared.result) : scheduler.finish(prepared.exec, prepared.result);
