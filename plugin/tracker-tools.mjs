@@ -286,12 +286,20 @@ export function registerTrackerTools(ctx, { getService } = {}) {
                 if (optIn.enabled) {
                   // Exact object identity prevents a fabricated session, a child, or a
                   // stale agent incarnation from acquiring unattended authority.
+                  // DSH 0.2.2 dropped AgentRegistry.roots(); there a delegated child is
+                  // recognised by its persisted session header, which names its parent.
+                  const isRoot = () => {
+                    if (typeof ctx.agents.roots === 'function') return ctx.agents.roots().includes(c.agent);
+                    const header = c.agent.session?.header;
+                    return header !== null && typeof header === 'object' && header.id === c.sessionId &&
+                      header.parentSession === undefined && header.origin !== 'subagent';
+                  };
                   const liveRoot = () => {
                     try {
-                      return typeof ctx.agents?.get === 'function' && typeof ctx.agents?.roots === 'function' &&
+                      return typeof ctx.agents?.get === 'function' &&
                         typeof ctx.agents?.currentInitiator === 'function' && c.agent.status === 'running' &&
                         ctx.agents.currentInitiator() === c.agent && ctx.agents.get(c.sessionId) === c.agent &&
-                        ctx.agents.roots().includes(c.agent);
+                        isRoot();
                     } catch { return false; }
                   };
                   if (liveRoot()) {
