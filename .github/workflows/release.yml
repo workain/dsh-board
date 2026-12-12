@@ -1,0 +1,98 @@
+# Release the plugin from a tag `v<version>` (harness-control#2443 S6b), e.g. `v0.1.1` for plugin/package.json at
+# 0.1.1. Checks and tests the plugin at the tagged commit, packs it with `npm pack` twice and requires the same
+# sha256, then publishes the tarball and its .sha256 as the assets of a GitHub release named after the tag.
+# Nothing goes to npm (the package is private).
+#
+# Installing it on a box is harness-control's job (deploy/dsh-plugin-delivery.md §8):
+#   deploy/install-dsh-plugin-release.sh --root <releases root> --node "$NODE" \
+#     --tarball dsh-board-<version>.tgz --sha256 <hex> --check-launcher "$LIVE" --source "workain/dsh-board@<sha> plugin (v<version>)"
+# This repository is private, so download the asset with an authenticated client, or rebuild it at the tagged commit
+# with `npm pack` in plugin/ (same bytes; the installer verifies the sha256).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+
+env:
+  # The fork's Host build toolchain (workain/deepseek-harness .github/workflows/workain-host-package.yml).
+  NODE_VERSION: '24.22.1'
+
+jobs:
+  release:
+    name: Check, test, pack and publish ${{ github.ref_name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: The tag names the package version, which declares engines.dsh and has no release yet
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          actual="$(node -p "require('./package.json').version")"
+          [ "$actual" = "$version" ] || { echo "tag $TAG names $version, plugin/package.json is at $actual" >&2; exit 1; }
+          engines="$(node -p "require('./package.json').engines?.dsh ?? ''")"
+          [ -n "$engines" ] || { echo "plugin/package.json declares no engines.dsh; the release installer refuses it" >&2; exit 1; }
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists; a release is immutable, bump the version" >&2; exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - run: node scripts/build.mjs --check
+      - run: npm test
+
+      - name: Pack twice; the bytes must match
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/again" "$RUNNER_TEMP/out"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/again" >/dev/null
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/out" >/dev/null
+          cd "$RUNNER_TEMP/out"; tgz="$(ls ./*.tgz)"; tgz="${tgz#./}"
+          sha256sum "$tgz" > "$tgz.sha256"
+          a="$(cd "$RUNNER_TEMP/again" && sha256sum "$tgz")"; b="$(cat "$tgz.sha256")"
+          [ "$a" = "$b" ] || { echo "two packs of one commit differ:"; echo "$a"; echo "$b"; exit 1; }
+
+      - name: Publish the GitHub release
+        working-directory: ${{ runner.temp }}/out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tgz="$(ls ./*.tgz)"; tgz="${tgz#./}"
+          sha256="$(cut -d' ' -f1 "$tgz.sha256")"
+          {
+            echo "\`$TAG\`, packed by run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} from \`$SHA\`."
+            echo
+            echo "sha256 \`$sha256\`"
+            echo
+            echo "Install on a box (harness-control \`deploy/dsh-plugin-delivery.md\` §8):"
+            echo '```sh'
+            echo "deploy/install-dsh-plugin-release.sh --root <releases root> --node \"\$NODE\" \\"
+            echo "  --tarball $tgz --sha256 $sha256 --check-launcher \"\$LIVE\" \\"
+            echo "  --source \"$GITHUB_REPOSITORY@$SHA plugin ($TAG)\""
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file notes.md \
+            "$tgz" "$tgz.sha256"
