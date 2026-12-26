@@ -308,6 +308,12 @@ test('tenant previews require a policy service and separate grants for each sour
   grant = 'tracker';
   assert.deepEqual(await read(args), { local: null, tracker: [] });
   assert.deepEqual([local, remote], [1, 1]);
+  grant = 'board';
+  const swap = createPeerReader(ctx, { async read() { grant = 'tracker'; return { boards: [], links: [] }; } }, () => tracker);
+  assert.deepEqual(await swap(args), { local: null, tracker: [] });
+  grant = 'both';
+  tracker.peerIssues = async () => { grant = 'board'; return []; };
+  assert.deepEqual(await read({ ...args, authorize: (id, source) => id === 's' && (!source || grant === 'both' || grant === source) }), { local: [], tracker: null });
 })
 
 test('real SQLite: exact routes, direct approval and tool/API race across instances', async t => {

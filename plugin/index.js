@@ -252,15 +252,14 @@ export function createPeerReader(ctx, service, getTracker) {
       const result = unavailableTasks();
       if (allowed('board')) try {
         const snapshot = await service.read(signal);
-        if (!allowed('board')) return unavailableTasks();
-        result.local = localTasks(snapshot, workspaceId, sessionId);
+        if (allowed('board')) result.local = localTasks(snapshot, workspaceId, sessionId);
       } catch { /* Local unavailability does not imply Tracker unavailability. */ }
       if (!allowed()) return unavailableTasks();
       const tracker = getTracker();
       if (tracker && allowed('tracker')) {
         try {
           const issues = await tracker.peerIssues({ workspaceId, incarnation, sessionId, signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]), assertCaller: () => allowed('tracker') });
-          if (!allowed('tracker') || getTracker() !== tracker) return unavailableTasks();
+          if (!allowed('tracker') || getTracker() !== tracker) return { local: allowed('board') ? result.local : null, tracker: null };
           result.tracker = issues?.map(({ id, title, status, boardId }) => ({ id, title: text(title, 200), status: text(status, 100), boardId, source: 'tracker' })) ?? null;
         } catch { /* No partial results or diagnostic data from Tracker. */ }
       }
