@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { apply, boardDatabasePath, inject, trackerPlugin } from './index.js';
+import { apply, boardDatabasePath, createPeerReader, inject, trackerPlugin } from './index.js';
 import { openTrackerSettings } from './tracker-settings.mjs';
 import { openAccountNamespace } from './tracker-account.mjs';
 import { createBoardService, MAX_BODY_BYTES, MAX_PENDING, MAX_SNAPSHOT_BYTES } from './service.mjs';
@@ -252,6 +252,45 @@ test('board.delete handles empty and large boards and snapshots queued command i
   assert.equal(largeIdentity.taskCount, 1000);
   assert.deepEqual((await large.mutate(cmd(0, 'board.delete', { boardId: 'large', expectedIdentity: largeIdentity }))).boards, []);
   await large.close();
+});
+
+test('peer tasks project only current workspace links and recheck standing authority', async t => {
+  const marker = process.env.WORKAIN_TENANT_ADMISSION;
+  t.after(() => { if (marker !== undefined) process.env.WORKAIN_TENANT_ADMISSION = marker; });
+  delete process.env.WORKAIN_TENANT_ADMISSION;
+  const live = { id: 'w', createdAt: 'one', sessionIds: ['s'] }, plugins = [], services = new Map();
+  const ctx = { workspaceRegistry: { get: () => live, archivedSessionIds: [] }, root: { get: () => ({ entries: () => plugins }) },
+    get: key => services.get(key), effect: fn => fn(), inject() {} };
+  const board = { id: 'b', workspaceId: 'w', statuses: [{ id: 'c', name: 'Todo' }],
+    tasks: Array.from({ length: 14 }, (_, i) => ({ id: `t${i}`, statusId: 'c', title: 'Task', description: 'secret' })) };
+  const links = board.tasks.map(task => ({ boardId: 'b', sessionId: 's', taskId: task.id }));
+  links[0].sessionId = 'other';
+  let calls = 0, allowed = true, change = () => {};
+  const service = { async read() { calls++; change(); return { boards: [{ ...board, workspaceId: 'other' }, board], links }; } };
+  const tracker = { async peerIssues() { calls++; return [{ id: 'A-1', title: 'Example', status: 'Open', boardId: '1', description: 'secret' }]; } };
+  const read = createPeerReader(ctx, service, () => tracker);
+  const args = { workspaceId: 'w', incarnation: 'one', sessionId: 's', signal: new AbortController().signal, authorize: id => id === 's' && allowed };
+  const denied = { local: null, tracker: null };
+  const result = await read(args);
+  assert.equal(result.local.length, 10);
+  assert.deepEqual(result.local[0], { id: 't1', title: 'Task', status: 'Todo', boardId: 'b', source: 'board' });
+  assert.deepEqual(result.tracker, [{ id: 'A-1', title: 'Example', status: 'Open', boardId: '1', source: 'tracker' }]);
+  for (const extra of [{ incarnation: 'stale' }, { authorize: () => 1 }, { authorize: async () => true }, { signal: AbortSignal.abort() }]) {
+    assert.deepEqual(await read({ ...args, ...extra }), denied);
+  }
+  live.hiddenSessionIds = ['s']; assert.deepEqual(await read(args), denied); live.hiddenSessionIds = [];
+  ctx.workspaceRegistry.archivedSessionIds = ['s']; assert.deepEqual(await read(args), denied); ctx.workspaceRegistry.archivedSessionIds = [];
+  assert.equal(calls, 2);
+  change = () => { allowed = false; };
+  assert.deepEqual(await read(args), denied); assert.equal(calls, 3);
+  allowed = true; change = () => {};
+  tracker.peerIssues = async () => { live.createdAt = 'two'; return []; };
+  assert.deepEqual(await read(args), denied); live.createdAt = 'one';
+  services.set('tenantScope', {}); assert.deepEqual(await read(args), denied); services.clear();
+  assert.deepEqual(await read(args), denied);
+  plugins.push({ options: { name: '@deepseek-ai/dsh-workain-identity' } });
+  assert.deepEqual(await createPeerReader(ctx, service, () => tracker)(args), denied);
+  assert.equal(calls, 4);
 });
 
 test('real SQLite: exact routes, direct approval and tool/API race across instances', async t => {

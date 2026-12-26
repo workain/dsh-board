@@ -1110,6 +1110,34 @@ const linkSet = (f, overrides = {}) => f.service.command({ op: 'links.set', work
 const sessionLinkCommand = (overrides = {}) => ({ op: 'links.session.read', workspaceId: 'ws', sessionId: 'session-1', ...overrides });
 const sessionLinkRead = (f, overrides = {}, signal) => f.service.command(sessionLinkCommand(overrides), signal);
 
+test('peer issues are bounded, pinned to one binding and discarded on revocation', async () => {
+  const f = await prepareLinks(); await linkSet(f);
+  const scope = { accountScope: 'a'.repeat(64), workspaceId: 'ws', workspaceCreatedAt: 'one' };
+  for (let i = 2; i < 10; i++) f.links.rows.push({ ...scope, issueId: `id-${i}`, sessionId: 'session-1' });
+  let calls = 0, allowed = true;
+  f.tracker.getIssueById = async id => { calls++; return { id, key: `ABC-${id.slice(3)}`, boards: [{ id: '1' }] }; };
+  const get = fixture().tracker.getIssue;
+  f.tracker.getIssue = async key => ({ ...await get(key), id: `id-${key.slice(4)}` });
+  const args = { workspaceId: 'ws', incarnation: 'one', sessionId: 'session-1', signal: new AbortController().signal, assertCaller: () => allowed };
+  assert.deepEqual(await f.service.peerIssues(args), ['ABC-1', 'ABC-2'].map(id => ({ id, title: 'Example', status: 'Open', boardId: '1', source: 'tracker' })));
+  assert.equal(calls, 4);
+  const lookup = f.tracker.getIssueById;
+  f.tracker.getIssueById = async () => { throw Object.assign(new Error(), { name: 'TrackerError', code: 'forbidden' }); };
+  assert.equal(await f.service.peerIssues(args), null);
+  f.tracker.getIssueById = lookup;
+  await rejected(f.service.peerIssues({ ...args, incarnation: 'stale' }), 'needs_reselect');
+  f.tracker.getIssue = async key => { allowed = false; return get(key); };
+  await rejected(f.service.peerIssues(args), 'forbidden');
+  allowed = true;
+  f.tracker.getIssue = async key => ({ ...await get(key), id: 'wrong' });
+  await rejected(f.service.peerIssues(args), 'conflict');
+  f.tracker.getIssue = async key => ({ ...await get(key), boards: [{ id: '99' }] });
+  await rejected(f.service.peerIssues(args), 'issue_not_in_selected_boards');
+  const restarted = createTrackerService({ settings: f.settings, tracker: f.tracker, workspaceRegistry: f.registry, links: f.links, resolveAccountScope: async () => f.control.scope });
+  await rejected(restarted.peerIssues(args), 'needs_reselect');
+  await restarted.close();
+});
+
 test('session links use exact IDs without board search, preserve memberships and project only verified fields', async () => {
   const f = await prepareLinks(); await linkSet(f);
   await f.service.command({ op: 'boards.list' }); await select(f.service, 2, ['2', '1']);

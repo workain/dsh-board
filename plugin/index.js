@@ -12,7 +12,7 @@ export const inject = ['connection', 'workspaceRegistry', 'tools', 'approval'];
 export const trackerPlugin = {
   name: 'dsh-board-tracker',
   inject: ['connection', 'workspaceRegistry', 'profileContext', 'credentials', 'tools', 'approval', 'agents'],
-  apply(ctx) {
+  apply(ctx, { attach } = {}) {
     let disposed = false, initializing, settings, links, namespace, service, credentialFlight;
     const stop = new AbortController();
     const unavailable = request => {
@@ -156,6 +156,7 @@ export const trackerPlugin = {
           path: '/api/dsh-board.tracker.mutate', methods: ['POST'], requestBody: 'streaming', fetch,
         });
         disposeTools = registerTrackerTools(ctx, { getService });
+        attach?.(() => disposed ? undefined : service);
       } catch (error) {
         // The tools module rolls back its own partial registrations.
         void dispose().catch(() => {});
@@ -191,6 +192,83 @@ function privateDirectory(dir) {
   const st = lstatSync(dir);
   if (typeof process.getuid !== 'function' || st.uid !== process.getuid() || (st.mode & 0o7777) !== 0o700) throw new Error('Board storage directory must be user-owned and mode 0700');
 }
+const tenantPlugins = new Set(['@deepseek-ai/dsh-workain-identity', '@deepseek-ai/dsh-experimental-tenancy', '@deepseek-ai/dsh-workain-org-scope']);
+const tenantServices = ['workainIdentity', 'tenantScope', 'tenantBindings'];
+const unavailableTasks = () => ({ local: null, tracker: null });
+function text(value, max) {
+  if (typeof value !== 'string' || !value.trim() || !value.isWellFormed() || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value)) throw Error('Invalid task field');
+  return value.slice(0, max).toWellFormed();
+}
+function localTasks({ boards, links }, workspaceId, sessionId) {
+  const linked = new Map(), result = [];
+  for (const link of links) {
+    if (link.sessionId !== sessionId) continue;
+    if (!linked.has(link.boardId)) linked.set(link.boardId, new Set());
+    linked.get(link.boardId).add(link.taskId);
+  }
+  for (const board of boards) {
+    if (board.workspaceId !== workspaceId || !linked.has(board.id)) continue;
+    const statuses = new Map(board.statuses.map(s => [s.id, s.name]));
+    for (const task of board.tasks) {
+      if (!linked.get(board.id).has(task.id) || !statuses.has(task.statusId)) continue;
+      result.push({ id: task.id, title: text(task.title, 200), status: text(statuses.get(task.statusId), 100), boardId: board.id, source: 'board' });
+      if (result.length === 10) return result;
+    }
+  }
+  return result;
+}
+
+// Host-only, one explicitly requested page row at a time. Never accept a
+// caller-supplied policy decision from tools or routes.
+export function createPeerReader(ctx, service, getTracker) {
+  let stopped = false, tenant = false, pending = 0;
+  ctx.effect(() => () => { stopped = true; }, 'dsh-board: stop peer reads');
+  for (const key of tenantServices) ctx.inject([key], () => { tenant = true; });
+  function singleOwner() {
+    const loader = ctx.root.get('loader');
+    tenant ||= Object.hasOwn(process.env, 'WORKAIN_TENANT_ADMISSION') || tenantServices.some(key => ctx.get(key) !== undefined) ||
+      [...loader.entries()].some(entry => tenantPlugins.has(entry.options.name));
+    return !stopped && !tenant;
+  }
+  return async function read({ workspaceId, incarnation, sessionId, signal, authorize } = {}) {
+    if (pending >= 5 || ![workspaceId, incarnation, sessionId].every(v => typeof v === 'string' && v.length && v.length <= 256) ||
+        typeof authorize !== 'function' || !(signal instanceof AbortSignal)) return unavailableTasks();
+    const allowed = () => {
+      try {
+        if (signal.aborted || !singleOwner()) return false;
+        const registry = ctx.workspaceRegistry, live = registry.get(workspaceId);
+        if (live?.id !== workspaceId || live.createdAt !== incarnation || !Array.isArray(live.sessionIds) || !live.sessionIds.includes(sessionId)) return false;
+        for (const scope of [registry, live]) for (const ids of [scope.archivedSessionIds, scope.hiddenSessionIds]) {
+          if (ids != null && (!Array.isArray(ids) || ids.includes(sessionId))) return false;
+        }
+        const decision = authorize(sessionId);
+        if (decision instanceof Promise) decision.catch(() => {});
+        return decision === true && !signal.aborted;
+      } catch { return false; }
+    };
+    if (!allowed()) return unavailableTasks();
+    pending++;
+    try {
+      const result = unavailableTasks();
+      try {
+        const snapshot = await service.read(signal);
+        if (!allowed()) return unavailableTasks();
+        result.local = localTasks(snapshot, workspaceId, sessionId);
+      } catch { /* Local unavailability does not imply Tracker unavailability. */ }
+      if (!allowed()) return unavailableTasks();
+      const tracker = getTracker();
+      if (tracker) {
+        try {
+          const issues = await tracker.peerIssues({ workspaceId, incarnation, sessionId, signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]), assertCaller: allowed });
+          if (!allowed() || getTracker() !== tracker) return unavailableTasks();
+          result.tracker = issues?.map(({ id, title, status, boardId }) => ({ id, title: text(title, 200), status: text(status, 100), boardId, source: 'tracker' })) ?? null;
+        } catch { /* No partial results or diagnostic data from Tracker. */ }
+      }
+      return allowed() ? result : unavailableTasks();
+    } finally { pending--; }
+  };
+}
+
 export async function apply(ctx) {
   if (Number(process.versions.node.split('.')[0]) < 24) throw new Error('dsh-board requires Node.js >=24');
   const filename = boardDatabasePath();
@@ -213,7 +291,12 @@ export async function apply(ctx) {
     }), 'dsh-board: owner write route');
     // This optional child owns its own routes and resources; it never gates the
     // local board if its dependencies or initialization are unavailable.
-    try { ctx.plugin(trackerPlugin); } catch { /* local board remains available */ }
+    let getTracker = () => undefined;
+    try { ctx.plugin(trackerPlugin, { attach: getter => { getTracker = getter; } }); } catch { /* local board remains available */ }
+    if (typeof ctx.provide === 'function') {
+      const read = createPeerReader(ctx, service, () => getTracker());
+      ctx.provide('workainPeerTasks', { read });
+    }
     ctx.tools.register({
       name: 'board_link_session',
       description: 'Link or unlink the calling agent’s own session to an existing board task in its actual workspace. The workspace and task must already exist.',

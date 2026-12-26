@@ -12,6 +12,12 @@ A local task board for [DeepSeek Harness](https://www.npmjs.com/package/@deepsee
 
 The local domain model also contains iterations, labels and comments, but this preview does **not** yet expose them in the UI or agent tools. Shared-board assignment, default board, deletion and cross-workspace/session-without-workspace linking are not exposed yet. Agents cannot create or edit local tasks through tools in this preview. The full project design and future integrations are broader than this preview.
 
+## Optional Host-only peer task reads
+
+A trusted server messenger may use `ctx.get('workainPeerTasks')?.read({ workspaceId, incarnation, sessionId, signal, authorize })` for one row of an explicitly requested page, never for search, polling or bulk discovery. No new HTTP route or model tool is involved. The messenger must supply an AbortSignal and a synchronous `authorize(sessionId)` that confirms single-owner access and current visibility on every call. Never accept this callback from request data. The reader also checks tenancy markers, services and loader entries, live workspace `createdAt`, session membership and archive/hidden lists. Failed checks suppress both sources.
+
+The result has `local` and `tracker` arrays, each independently `null` if unavailable. An empty array means no visible matches in the bounded read, not a complete inventory. Incomplete Tracker reads with no verified issue return null. Nonempty previews may omit additional links. Each item contains only `id` (local task ID or Tracker issue key), `title`, `status`, `boardId` and `source` (`board` or `tracker`). Treat all text as untrusted. Titles and statuses are capped at 200 and 100 UTF-16 units. The reader allows five concurrent requests, returns at most ten local tasks and two Tracker issues per session, and skips inactive statuses. Tracker requires an already initialized service and live selected binding; this path does not start Tracker or restore saved selections. It limits discovery to the first two linked immutable IDs, with two verification passes and at most two detail reads in a three-second budget. The sources are not an atomic snapshot. Local board assignments are keyed by workspace ID, not incarnation, so do not reuse IDs for unrelated workspaces.
+
 ## Requirements and installation
 
 - DeepSeek Harness **0.2.1-rc.5**; other versions are not yet tested.

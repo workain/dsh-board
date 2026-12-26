@@ -476,7 +476,24 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
     return { revision: state.revision, configured: !!state.settings.connection,
       orgType: state.settings.connection?.orgType ?? null, workspaces: structuredClone(state.settings.workspaces), needsReselect, verificationUnavailable: [...unavailable], unattendedIssueCreation, unattendedIssueCreationStored };
   }
-  async function commandImpl(c, signal) {
+  // A peer page must not restore every selected board or silently switch
+  // account, configuration or link revision between discovery and detail.
+  function peerBinding(wid, incarnation, assertCaller) {
+    const initial = current(), binding = bindings.get(wid);
+    const selected = initial.settings.workspaces[wid];
+    const check = () => {
+      if (assertCaller() !== true || closed) fail('forbidden', 403);
+      const state = current();
+      if (!binding || bindings.get(wid) !== binding || binding.incarnation !== incarnation ||
+          workspaceRegistry.get(wid)?.createdAt !== incarnation || state.revision !== initial.revision ||
+          binding.revision !== state.revision || !state.settings.connection || !selected?.length ||
+          !sameIds(selected, state.settings.workspaces[wid])) fail('needs_reselect', 409);
+    };
+    check();
+    return { check, selected: [...selected], revision: () => links.read({ accountScope: binding.accountScope,
+      workspaceId: wid, workspaceCreatedAt: incarnation }).revision };
+  }
+  async function commandImpl(c, signal, peer) {
     checkCommand(c); signal.throwIfAborted();
     const state = current();
     if (c.op === 'configuration.unattendedRead') {
@@ -546,12 +563,12 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
       return { revision: nextRevision, workspaceId: wid, enabled: c.enabled };
     }
     if (c.op === 'links.read' || c.op === 'links.issue.read' || c.op === 'links.session.read' || c.op === 'links.set') {
-      await ensureBinding(c.workspaceId, signal);
-      return linksCommand(c, signal, current());
+      if (peer) peer.check(); else await ensureBinding(c.workspaceId, signal);
+      return linksCommand(c, signal, current(), peer);
     }
     if (c.op.startsWith('issue.')) {
-      await ensureBinding(c.workspaceId, signal);
-      const scope = makeWorkspaceScope({ workspaceId: c.workspaceId, boardId: c.boardId, signal }, false);
+      if (peer) peer.check(); else await ensureBinding(c.workspaceId, signal);
+      const scope = makeWorkspaceScope({ workspaceId: c.workspaceId, boardId: c.boardId, signal }, false, undefined, peer?.check);
       const issueKey = c.issueKey;
       switch (c.op) {
         case 'issue.read': return scope.getIssue({ issueKey, issueId: c.issueId });
@@ -726,7 +743,7 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
   // Link authorization is scoped to the selected board, exact in-memory binding,
   // credential snapshot, workspace incarnation and live account principal. All
   // remote work completes before entering the synchronous store transaction.
-  async function linksCommand(c, signal, initial) {
+  async function linksCommand(c, signal, initial, peer) {
     if (!links) fail('unavailable', 503);
     const wid = c.workspaceId, incarnation = workspace(wid), binding = bindings.get(wid);
     const selected = initial.settings.workspaces[wid];
@@ -738,6 +755,7 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
     const selectedBoards = [...selected];
     function check() {
       signal.throwIfAborted();
+      peer?.check();
       const item = workspaceRegistry.get(wid), state = current();
       if (!item || item.createdAt !== incarnation || state.revision !== initial.revision || !state.settings.connection ||
           bindings.get(wid) !== binding || binding.revision !== initial.revision || binding.incarnation !== incarnation || binding.identity !== identity || binding.accountScope !== selectedScope ||
@@ -786,7 +804,8 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
       member(check(), c.sessionId, true);
       // Stable order makes the cap and board choice independent of store ordering.
       before.issueIds.sort();
-      let incomplete = before.issueIds.length > MAX_SESSION_LINK_LOOKUPS;
+      const limit = peer ? 2 : MAX_SESSION_LINK_LOOKUPS;
+      let incomplete = before.issueIds.length > limit;
       async function resolveIssue(id) {
         member(check(), c.sessionId, true);
         let issue;
@@ -826,7 +845,7 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
         member(check(), c.sessionId, true);
         return values;
       }
-      const candidates = (await sweep(before.issueIds.slice(0, MAX_SESSION_LINK_LOOKUPS))).filter(Boolean);
+      const candidates = (await sweep(before.issueIds.slice(0, limit))).filter(Boolean);
       // Revalidate every positive result after the first sweep. Tracker and SQLite
       // cannot share an atomic snapshot; changes during this pass remain possible.
       const latest = await sweep(candidates.map(candidate => candidate.issueId));
@@ -983,7 +1002,7 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
     return job;
   }
   const read = signal => run(s => readImpl(s), signal);
-  const command = (value, signal) => {
+  const command = (value, signal, peer) => {
     // Validate and capture before scheduling work: a trusted in-process caller may
     // otherwise mutate an object while credential or membership checks are pending.
     try {
@@ -991,7 +1010,7 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
       const snapshot = structuredClone(value);
       const freeze = v => { if (v && typeof v === 'object') { for (const child of Object.values(v)) freeze(child); Object.freeze(v); } return v; };
       freeze(snapshot);
-      return run(s => commandImpl(snapshot, s), signal);
+      return run(s => commandImpl(snapshot, s, peer), signal);
     } catch (error) { return Promise.reject(error); }
   };
   function close() {
@@ -1138,7 +1157,7 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
   }
   // Only the owner's authenticated HTTP command dispatcher may omit a session.
   // Session tools always use the wrapper above and retain all session checks.
-  function makeWorkspaceScope(options, requireSession, deadline) {
+  function makeWorkspaceScope(options, requireSession, deadline, peerCheck) {
     if (requireSession) fields(options, ['workspaceId', 'sessionId', 'signal'], ['assertCaller']);
     else shape(options, ['workspaceId', 'boardId', 'signal']);
     const { workspaceId: wid, sessionId: sid, boardId: requestedBoard, signal: callerSignal, assertCaller } = options;
@@ -1158,6 +1177,7 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
 
     function check(signal) {
       signal.throwIfAborted();
+      peerCheck?.();
       // Host-only standing authority must survive every service async boundary,
       // not just unattended creation. No callback means the approved path.
       if (assertCaller) {
@@ -1666,5 +1686,24 @@ export function createTrackerService({ settings, tracker, workspaceRegistry, lin
       },
     });
   }
-  return Object.freeze({ read, command, fetch, close, toolScope, currentWorkspace });
+  // Only the in-process peer reader can pass this guard. It is not a command
+  // field and cannot be selected by a route or a model tool.
+  async function peerIssues({ workspaceId, incarnation, sessionId, signal, assertCaller }) {
+    const peer = peerBinding(workspaceId, incarnation, assertCaller);
+    const result = await command({ op: 'links.session.read', workspaceId, sessionId }, signal, peer);
+    peer.check();
+    const issues = [];
+    for (const { boardId, issueId, issueKey, sessionId: owner } of result.links) {
+      if (owner !== sessionId || !peer.selected.includes(boardId)) fail('forbidden', 403);
+      peer.check();
+      const issue = await command({ op: 'issue.read', workspaceId, boardId, issueId, issueKey }, signal, peer);
+      peer.check();
+      if (issue.id !== issueId || issue.key !== issueKey) fail('conflict', 409);
+      issues.push({ id: issue.key, title: issue.summary, status: issue.status.display, boardId, source: 'tracker' });
+    }
+    if (peer.revision() !== result.revision) fail('conflict', 409);
+    peer.check();
+    return result.incomplete && !issues.length ? null : issues;
+  }
+  return Object.freeze({ read, command, fetch, close, toolScope, currentWorkspace, peerIssues });
 }
