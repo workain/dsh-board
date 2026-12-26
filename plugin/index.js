@@ -224,24 +224,24 @@ export function createPeerReader(ctx, service, getTracker) {
   let stopped = false, tenant = false, pending = 0;
   ctx.effect(() => () => { stopped = true; }, 'dsh-board: stop peer reads');
   for (const key of tenantServices) ctx.inject([key], () => { tenant = true; });
-  function singleOwner() {
+  function hostReady() {
     const loader = ctx.root.get('loader');
     tenant ||= Object.hasOwn(process.env, 'WORKAIN_TENANT_ADMISSION') || tenantServices.some(key => ctx.get(key) !== undefined) ||
       [...loader.entries()].some(entry => tenantPlugins.has(entry.options.name));
-    return !stopped && !tenant;
+    return !stopped && (!tenant || typeof ctx.get('workainPeerBoardAccess')?.allows === 'function');
   }
   return async function read({ workspaceId, incarnation, sessionId, signal, authorize } = {}) {
     if (pending >= 5 || ![workspaceId, incarnation, sessionId].every(v => typeof v === 'string' && v.length && v.length <= 256) ||
         typeof authorize !== 'function' || !(signal instanceof AbortSignal)) return unavailableTasks();
-    const allowed = () => {
+    const allowed = source => {
       try {
-        if (signal.aborted || !singleOwner()) return false;
+        if (signal.aborted || !hostReady()) return false;
         const registry = ctx.workspaceRegistry, live = registry.get(workspaceId);
         if (live?.id !== workspaceId || live.createdAt !== incarnation || !Array.isArray(live.sessionIds) || !live.sessionIds.includes(sessionId)) return false;
         for (const scope of [registry, live]) for (const ids of [scope.archivedSessionIds, scope.hiddenSessionIds]) {
           if (ids != null && (!Array.isArray(ids) || ids.includes(sessionId))) return false;
         }
-        const decision = authorize(sessionId);
+        const decision = authorize(sessionId, source);
         if (decision instanceof Promise) decision.catch(() => {});
         return decision === true && !signal.aborted;
       } catch { return false; }
@@ -250,21 +250,23 @@ export function createPeerReader(ctx, service, getTracker) {
     pending++;
     try {
       const result = unavailableTasks();
-      try {
+      if (allowed('board')) try {
         const snapshot = await service.read(signal);
-        if (!allowed()) return unavailableTasks();
+        if (!allowed('board')) return unavailableTasks();
         result.local = localTasks(snapshot, workspaceId, sessionId);
       } catch { /* Local unavailability does not imply Tracker unavailability. */ }
       if (!allowed()) return unavailableTasks();
       const tracker = getTracker();
-      if (tracker) {
+      if (tracker && allowed('tracker')) {
         try {
-          const issues = await tracker.peerIssues({ workspaceId, incarnation, sessionId, signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]), assertCaller: allowed });
-          if (!allowed() || getTracker() !== tracker) return unavailableTasks();
+          const issues = await tracker.peerIssues({ workspaceId, incarnation, sessionId, signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]), assertCaller: () => allowed('tracker') });
+          if (!allowed('tracker') || getTracker() !== tracker) return unavailableTasks();
           result.tracker = issues?.map(({ id, title, status, boardId }) => ({ id, title: text(title, 200), status: text(status, 100), boardId, source: 'tracker' })) ?? null;
         } catch { /* No partial results or diagnostic data from Tracker. */ }
       }
-      return allowed() ? result : unavailableTasks();
+      if (!allowed('board')) result.local = null;
+      if (!allowed('tracker')) result.tracker = null;
+      return result;
     } finally { pending--; }
   };
 }

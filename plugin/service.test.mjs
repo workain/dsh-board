@@ -293,6 +293,23 @@ test('peer tasks project only current workspace links and recheck standing autho
   assert.equal(calls, 4);
 });
 
+test('tenant previews require a policy service and separate grants for each source', async () => {
+  const live = { id: 'w', createdAt: 'one', sessionIds: ['s'] }, services = new Map([['tenantScope', {}]]);
+  const ctx = { workspaceRegistry: { get: () => live, archivedSessionIds: [] }, root: { get: () => ({ entries: () => [] }) },
+    get: key => services.get(key), effect: fn => fn(), inject() {} };
+  let local = 0, remote = 0, grant = 'board';
+  const tracker = { async peerIssues() { remote++; return []; } };
+  const read = createPeerReader(ctx, { async read() { local++; return { boards: [], links: [] }; } }, () => tracker);
+  const args = { workspaceId: 'w', incarnation: 'one', sessionId: 's', signal: new AbortController().signal,
+    authorize: (id, source) => id === 's' && (!source || source === grant) };
+  assert.deepEqual(await read(args), { local: null, tracker: null });
+  services.set('workainPeerBoardAccess', { allows: () => true });
+  assert.deepEqual(await read(args), { local: [], tracker: null });
+  grant = 'tracker';
+  assert.deepEqual(await read(args), { local: null, tracker: [] });
+  assert.deepEqual([local, remote], [1, 1]);
+})
+
 test('real SQLite: exact routes, direct approval and tool/API race across instances', async t => {
   const { dir } = fixture(t);
   await inHome(dir, async () => {
